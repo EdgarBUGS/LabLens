@@ -9,6 +9,8 @@
 
 import {ai} from '@/ai/genkit';
 import {z} from 'genkit';
+import { cookies, headers } from 'next/headers';
+import { dailyLimiter } from '@/lib/rate-limit';
 
 const IdentifyEquipmentInputSchema = z.object({
   photoDataUri: z
@@ -19,17 +21,77 @@ const IdentifyEquipmentInputSchema = z.object({
 });
 export type IdentifyEquipmentInput = z.infer<typeof IdentifyEquipmentInputSchema>;
 
+const RateInfoSchema = z.object({
+  userCount: z.number().describe('Number of scans used by this user today.'),
+  userMax: z.number().describe('Max scans allowed per user per day.'),
+  totalCount: z.number().describe('Total scans used by all users today.'),
+  totalMax: z.number().describe('Global max scans allowed per day.'),
+  dateKey: z.string().describe('The UTC date key for the counters (YYYY-MM-DD).'),
+});
+
 const IdentifyEquipmentOutputSchema = z.object({
   equipmentName: z.string().describe('The name of the identified lab equipment.'),
   description: z.string().describe('A detailed description of the lab equipment and its uses.'),
   category: z.string().describe('The category of the lab equipment (e.g., glassware, heating apparatus).'),
   isLaboratoryEquipment: z.boolean().describe('Whether the identified item is actually laboratory equipment.'),
   rejectionReason: z.string().optional().describe('Reason for rejection if the item is not laboratory equipment.'),
+  rate: RateInfoSchema.optional().describe('Rate limit information for the current request.'),
 });
 export type IdentifyEquipmentOutput = z.infer<typeof IdentifyEquipmentOutputSchema>;
 
 export async function identifyEquipment(input: IdentifyEquipmentInput): Promise<IdentifyEquipmentOutput> {
-  return identifyEquipmentFlow(input);
+  // Rate limit: per-user max 3/day, global max 30/day
+  // Derive a best-effort userId from cookie or IP. In production, replace with authenticated user id.
+  const cookieStore = await cookies();
+  const anonId = cookieStore.get('anonId')?.value;
+  const headerStore = await headers();
+  const ip = headerStore.get('x-forwarded-for') || headerStore.get('x-real-ip') || 'unknown-ip';
+  const userId = anonId ? `cookie:${anonId}` : `ip:${ip}`;
+
+  const USER_MAX = 3;
+  const GLOBAL_MAX = 30;
+
+  const check = dailyLimiter.checkAndIncrement(userId, USER_MAX, GLOBAL_MAX);
+  if (!check.allowed) {
+    const stats = dailyLimiter.getStatsForUser(userId);
+    const details = `(used ${stats.userCount} of ${USER_MAX}; global ${stats.total} of ${GLOBAL_MAX})`;
+    // Surface a user-friendly error that client can handle
+    throw new Error((check.reason || 'Rate limit exceeded. Please try again tomorrow.') + ' ' + details);
+  }
+
+  const stats = dailyLimiter.getStatsForUser(userId);
+  const flowOutput = await identifyEquipmentFlow(input);
+  return {
+    ...flowOutput,
+    rate: {
+      userCount: stats.userCount,
+      userMax: USER_MAX,
+      totalCount: stats.total,
+      totalMax: GLOBAL_MAX,
+      dateKey: stats.dateKey,
+    },
+  };
+}
+
+export type ScanRateInfo = z.infer<typeof RateInfoSchema>;
+
+export async function getScanRateInfo(): Promise<ScanRateInfo> {
+  const cookieStore = await cookies();
+  const anonId = cookieStore.get('anonId')?.value;
+  const headerStore = await headers();
+  const ip = headerStore.get('x-forwarded-for') || headerStore.get('x-real-ip') || 'unknown-ip';
+  const userId = anonId ? `cookie:${anonId}` : `ip:${ip}`;
+
+  const USER_MAX = 3;
+  const GLOBAL_MAX = 30;
+  const stats = dailyLimiter.getStatsForUser(userId);
+  return {
+    userCount: stats.userCount,
+    userMax: USER_MAX,
+    totalCount: stats.total,
+    totalMax: GLOBAL_MAX,
+    dateKey: stats.dateKey,
+  };
 }
 
 const prompt = ai.definePrompt({
