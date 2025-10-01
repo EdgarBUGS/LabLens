@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { identifyEquipment } from '@/ai/flows/identify-equipment';
+import { getScanRateInfo } from '@/ai/flows/identify-equipment';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -24,6 +25,13 @@ export function LiveScan() {
   const [identificationResult, setIdentificationResult] = useState<IdentifyEquipmentOutput | null>(null);
   const [isNavigating, setIsNavigating] = useState(false);
   const [shouldNavigate, setShouldNavigate] = useState(false);
+  const [rateInfo, setRateInfo] = useState<{
+    userCount: number;
+    userMax: number;
+    totalCount: number;
+    totalMax: number;
+    dateKey: string;
+  } | null>(null);
 
   const setupCamera = useCallback(async () => {
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
@@ -57,6 +65,18 @@ export function LiveScan() {
       }
     };
   }, [setupCamera]);
+
+  // Fetch initial rate info
+  useEffect(() => {
+    (async () => {
+      try {
+        const info = await getScanRateInfo();
+        setRateInfo(info);
+      } catch (e) {
+        // ignore
+      }
+    })();
+  }, []);
 
   // Voice command: Listen for 'Identify Equipment' and trigger scan
   useEffect(() => {
@@ -110,6 +130,7 @@ export function LiveScan() {
       
       try {
         const result: IdentifyEquipmentOutput = await identifyEquipment({ photoDataUri: capturedImageDataUri });
+        if (result.rate) setRateInfo(result.rate);
 
         if (result && result.equipmentName) {
           // Check if the identified item is actually laboratory equipment
@@ -117,7 +138,9 @@ export function LiveScan() {
             setIdentificationResult(result);
             toast({
               title: "Equipment Identified!",
-              description: `Identified as: ${result.equipmentName}`,
+              description: result.rate
+                ? `Identified as: ${result.equipmentName} • Attempts: ${result.rate.userCount}/${result.rate.userMax} (Global ${result.rate.totalCount}/${result.rate.totalMax})`
+                : `Identified as: ${result.equipmentName}`,
             });
             
             // Set flag to trigger navigation in useEffect
@@ -128,21 +151,34 @@ export function LiveScan() {
             toast({
               variant: "destructive",
               title: "Not Laboratory Equipment",
-              description: result.rejectionReason || "This item is not laboratory equipment.",
+              description: result.rate
+                ? `${result.rejectionReason || "This item is not laboratory equipment."} • Attempts: ${result.rate.userCount}/${result.rate.userMax} (Global ${result.rate.totalCount}/${result.rate.totalMax})`
+                : (result.rejectionReason || "This item is not laboratory equipment."),
             });
             setError("The scanned item is not laboratory equipment. Please scan a piece of lab equipment instead.");
           }
         } else {
           throw new Error("Identification failed. No equipment name found in result.");
         }
-      } catch (err) {
+      } catch (err: any) {
         console.error("Identification error:", err);
-        setError("Could not identify the equipment. Please try again with a clearer image.");
+        const msg = typeof err?.message === 'string' ? err.message : '';
+        const isRateLimited = msg.includes('limit');
+        setError(isRateLimited
+          ? msg
+          : "Could not identify the equipment. Please try again with a clearer image.");
         toast({
           variant: "destructive",
-          title: "Identification Failed",
-          description: "We couldn't identify the equipment. Please try again.",
+          title: isRateLimited ? "Rate Limit Reached" : "Identification Failed",
+          description: isRateLimited ? msg : "We couldn't identify the equipment. Please try again.",
         });
+        // Refresh rate info after error to reflect latest counts
+        try {
+          const info = await getScanRateInfo();
+          setRateInfo(info);
+        } catch (e) {
+          // ignore
+        }
       } finally {
         setIsLoading(false);
       }
@@ -275,7 +311,22 @@ export function LiveScan() {
           </Alert>
         )}
 
-        <div className="mt-6 flex justify-center gap-3">
+        <div className="mt-2 text-sm text-muted-foreground flex justify-between items-center">
+          <div>
+            {rateInfo ? (
+              <span>
+                Attempts: {rateInfo.userCount}/{rateInfo.userMax} (Global {rateInfo.totalCount}/{rateInfo.totalMax})
+              </span>
+            ) : (
+              <span>Attempts: …</span>
+            )}
+          </div>
+          {rateInfo && (
+            <span className="text-xs">UTC {rateInfo.dateKey}</span>
+          )}
+        </div>
+
+        <div className="mt-4 flex justify-center gap-3">
           {!capturedImage ? (
             <Button onClick={handleScan} disabled={isLoading || !isCameraReady || !!error} size="lg">
               {isLoading ? (
